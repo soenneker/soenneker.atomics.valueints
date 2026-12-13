@@ -261,6 +261,7 @@ public struct ValueAtomicInt
     /// </summary>
     /// <param name="update">Function that computes a replacement value from the current value.</param>
     /// <returns>The updated value.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int Update(Func<int, int> update)
     {
         ArgumentNullException.ThrowIfNull(update);
@@ -276,7 +277,7 @@ public struct ValueAtomicInt
             if (prior == original)
                 return next;
 
-            spin.SpinOnce();
+            Backoff(ref spin);
         }
     }
 
@@ -301,6 +302,7 @@ public struct ValueAtomicInt
     /// <param name="x">Operand passed to the accumulator function.</param>
     /// <param name="accumulator">Function that combines the current value with the supplied operand.</param>
     /// <returns>The resulting value.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int Accumulate(int x, Func<int, int, int> accumulator)
     {
         ArgumentNullException.ThrowIfNull(accumulator);
@@ -316,7 +318,7 @@ public struct ValueAtomicInt
             if (prior == original)
                 return next;
 
-            spin.SpinOnce();
+            Backoff(ref spin);
         }
     }
 
@@ -337,6 +339,7 @@ public struct ValueAtomicInt
     /// <param name="state">State passed to each invocation.</param>
     /// <param name="update">A callback that may run multiple times when another writer wins a race.</param>
     /// <returns>The successfully published value.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int Update<TState>(TState state, Func<int, TState, int> update)
     {
         ArgumentNullException.ThrowIfNull(update);
@@ -349,8 +352,19 @@ public struct ValueAtomicInt
             if (prior == original)
                 return next;
 
-            spin.SpinOnce();
+            Backoff(ref spin);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Backoff(ref SpinWait spin)
+    {
+        // Retry isolated collisions promptly. After repeated losses, give the
+        // writer a longer burst before competing for the same cache line again.
+        if (spin.Count >= 2 && !spin.NextSpinWillYield)
+            Thread.SpinWait(64);
+
+        spin.SpinOnce();
     }
 
     /// <summary>
