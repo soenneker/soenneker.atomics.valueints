@@ -206,20 +206,24 @@ public struct ValueAtomicInt
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int SetIfGreater(int value)
     {
+        int current = Volatile.Read(ref _value);
         var spin = new SpinWait();
 
-        while (true)
+        while (value > current)
         {
-            int current = Volatile.Read(ref _value);
-            if (value <= current)
-                return current;
-
             int prior = Interlocked.CompareExchange(ref _value, value, current);
             if (prior == current)
                 return value;
 
+            // A competing writer may already have satisfied the bound.
+            if (value <= prior)
+                return prior;
+
             spin.SpinOnce();
+            current = Volatile.Read(ref _value);
         }
+
+        return current;
     }
 
     /// <summary>
@@ -230,20 +234,24 @@ public struct ValueAtomicInt
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int SetIfLess(int value)
     {
+        int current = Volatile.Read(ref _value);
         var spin = new SpinWait();
 
-        while (true)
+        while (value < current)
         {
-            int current = Volatile.Read(ref _value);
-            if (value >= current)
-                return current;
-
             int prior = Interlocked.CompareExchange(ref _value, value, current);
             if (prior == current)
                 return value;
 
+            // A competing writer may already have satisfied the bound.
+            if (value >= prior)
+                return prior;
+
             spin.SpinOnce();
+            current = Volatile.Read(ref _value);
         }
+
+        return current;
     }
 
     // ---- CAS-loop transforms ----
@@ -255,8 +263,7 @@ public struct ValueAtomicInt
     /// <returns>The updated value.</returns>
     public int Update(Func<int, int> update)
     {
-        if (update is null)
-            throw new ArgumentNullException(nameof(update));
+        ArgumentNullException.ThrowIfNull(update);
 
         var spin = new SpinWait();
 
@@ -296,8 +303,7 @@ public struct ValueAtomicInt
     /// <returns>The resulting value.</returns>
     public int Accumulate(int x, Func<int, int, int> accumulator)
     {
-        if (accumulator is null)
-            throw new ArgumentNullException(nameof(accumulator));
+        ArgumentNullException.ThrowIfNull(accumulator);
 
         var spin = new SpinWait();
 
