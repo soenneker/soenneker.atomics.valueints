@@ -27,7 +27,7 @@ public struct ValueAtomicInt
     public int Value
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => Volatile.Read(ref _value);
+        readonly get => Volatile.Read(in _value);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         set => Interlocked.Exchange(ref _value, value);
@@ -38,7 +38,7 @@ public struct ValueAtomicInt
     /// </summary>
     /// <returns>The current value observed with acquire memory-ordering semantics.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int Read() => Volatile.Read(ref _value);
+    public readonly int Read() => Volatile.Read(in _value);
 
     /// <summary>
     /// Writes the value atomically.
@@ -207,23 +207,11 @@ public struct ValueAtomicInt
     public int SetIfGreater(int value)
     {
         int current = Volatile.Read(ref _value);
-        var spin = new SpinWait();
+        if (value <= current)
+            return current;
 
-        while (value > current)
-        {
-            int prior = Interlocked.CompareExchange(ref _value, value, current);
-            if (prior == current)
-                return value;
-
-            // A competing writer may already have satisfied the bound.
-            if (value <= prior)
-                return prior;
-
-            spin.SpinOnce();
-            current = Volatile.Read(ref _value);
-        }
-
-        return current;
+        int observed = Interlocked.CompareExchange(ref _value, value, current);
+        return observed == current ? value : RetryBound(value, observed, greater: true);
     }
 
     /// <summary>
@@ -235,23 +223,30 @@ public struct ValueAtomicInt
     public int SetIfLess(int value)
     {
         int current = Volatile.Read(ref _value);
+        if (value >= current)
+            return current;
+
+        int observed = Interlocked.CompareExchange(ref _value, value, current);
+        return observed == current ? value : RetryBound(value, observed, greater: false);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int RetryBound(int value, int observed, bool greater)
+    {
         var spin = new SpinWait();
-
-        while (value < current)
+        while (greater ? value > observed : value < observed)
         {
-            int prior = Interlocked.CompareExchange(ref _value, value, current);
-            if (prior == current)
-                return value;
-
-            // A competing writer may already have satisfied the bound.
-            if (value >= prior)
-                return prior;
-
             spin.SpinOnce();
-            current = Volatile.Read(ref _value);
+            int current = Volatile.Read(ref _value);
+            if (greater ? value <= current : value >= current)
+                return current;
+
+            observed = Interlocked.CompareExchange(ref _value, value, current);
+            if (observed == current)
+                return value;
         }
 
-        return current;
+        return observed;
     }
 
     // ---- CAS-loop transforms ----
@@ -267,6 +262,7 @@ public struct ValueAtomicInt
         ArgumentNullException.ThrowIfNull(update);
 
         var spin = new SpinWait();
+        bool retried = false;
 
         while (true)
         {
@@ -277,7 +273,8 @@ public struct ValueAtomicInt
             if (prior == original)
                 return next;
 
-            Backoff(ref spin);
+            Backoff(ref spin, prior, retried);
+            retried = true;
         }
     }
 
@@ -308,6 +305,7 @@ public struct ValueAtomicInt
         ArgumentNullException.ThrowIfNull(accumulator);
 
         var spin = new SpinWait();
+        bool retried = false;
 
         while (true)
         {
@@ -318,7 +316,8 @@ public struct ValueAtomicInt
             if (prior == original)
                 return next;
 
-            Backoff(ref spin);
+            Backoff(ref spin, prior, retried);
+            retried = true;
         }
     }
 
@@ -344,6 +343,7 @@ public struct ValueAtomicInt
     {
         ArgumentNullException.ThrowIfNull(update);
         var spin = new SpinWait();
+        bool retried = false;
         while (true)
         {
             int original = Volatile.Read(ref _value);
@@ -352,17 +352,21 @@ public struct ValueAtomicInt
             if (prior == original)
                 return next;
 
-            Backoff(ref spin);
+            Backoff(ref spin, prior, retried);
+            retried = true;
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Backoff(ref SpinWait spin)
+    private void Backoff(ref SpinWait spin, int observed, bool retried)
     {
-        // Retry isolated collisions promptly. After repeated losses, give the
-        // writer a longer burst before competing for the same cache line again.
-        if (spin.Count >= 2 && !spin.NextSpinWillYield)
-            Thread.SpinWait(64);
+        // Skip the delay for an isolated collision. Space out retries if the
+        // value is still changing, then let SpinWait yield under sustained load.
+        if (!retried && Volatile.Read(ref _value) == observed)
+            return;
+
+        if (!spin.NextSpinWillYield)
+            Thread.SpinWait(128);
 
         spin.SpinOnce();
     }
@@ -370,6 +374,6 @@ public struct ValueAtomicInt
     /// <summary>
     /// Returns a string representation of the current value.
     /// </summary>
-    public override string ToString() => Volatile.Read(ref _value)
+    public override readonly string ToString() => Volatile.Read(in _value)
                                                  .ToString();
 }
